@@ -1,0 +1,419 @@
+name: Gerar APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Criar projeto
+        run: |
+          mkdir -p pc/app
+          cat > pc/app/build.gradle.kts <<'PCEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.pccursor"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.pccursor"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          PCEOF
+          mkdir -p pc/app/src/main
+          cat > pc/app/src/main/AndroidManifest.xml <<'PCEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="PC Cursor" android:allowBackup="false">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".PcService"
+                      android:exported="true"
+                      android:label="PC Cursor"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService"/>
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility_config"/>
+                  </service>
+              </application>
+          </manifest>
+          PCEOF
+          mkdir -p pc/app/src/main/java/com/example/pccursor
+          cat > pc/app/src/main/java/com/example/pccursor/MainActivity.kt <<'PCEOF'
+          package com.example.pccursor
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 96, 48, 48) }
+                  l.addView(TextView(this).apply {
+                      textSize = 16f
+                      text = "1. Toque no botao abaixo.\n2. Em Apps instalados / Servicos baixados, ative \"PC Cursor\".\n3. Abra o navegador no modo computador: o cursor, o touchpad e o teclado aparecem por cima de tudo.\n\nPara desligar, desative o servico na mesma tela."
+                  })
+                  l.addView(Button(this).apply {
+                      text = "Abrir configuracoes de acessibilidade"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  })
+                  setContentView(l)
+              }
+          }
+          PCEOF
+          mkdir -p pc/app/src/main/java/com/example/pccursor
+          cat > pc/app/src/main/java/com/example/pccursor/PcService.kt <<'PCEOF'
+          package com.example.pccursor
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Context
+          import android.graphics.*
+          import android.os.Build
+          import android.os.Bundle
+          import android.util.DisplayMetrics
+          import android.view.*
+          import android.view.WindowManager.LayoutParams as WLP
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlin.math.abs
+
+          class ArrowView(c: Context) : View(c) {
+              private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+              private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK; style = Paint.Style.STROKE; strokeWidth = 3f }
+              override fun onDraw(c: Canvas) {
+                  val s = width / 28f
+                  val p = Path()
+                  p.moveTo(3f, 3f); p.lineTo(3f, 3f + 19 * s); p.lineTo(3f + 5 * s, 3f + 14.5f * s)
+                  p.lineTo(3f + 8.5f * s, 3f + 22 * s); p.lineTo(3f + 11.5f * s, 3f + 20.5f * s)
+                  p.lineTo(3f + 8f * s, 3f + 13.5f * s); p.lineTo(3f + 15f * s, 3f + 13.5f * s); p.close()
+                  c.drawPath(p, fill); c.drawPath(p, line)
+              }
+          }
+
+          class PcService : AccessibilityService() {
+              private lateinit var wm: WindowManager
+              private val views = mutableListOf<View>()
+              private lateinit var cursor: View
+              private lateinit var cursorLp: WLP
+              private var cx = 0f
+              private var cy = 0f
+              private var sw = 0
+              private var sh = 0
+              private var drag = false
+              private var scroll = false
+              private var shift = false
+              private val keyViews = mutableListOf<TextView>()
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              override fun onServiceConnected() {
+                  if (views.isNotEmpty()) return
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  val m = DisplayMetrics()
+                  @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(m)
+                  sw = m.widthPixels; sh = m.heightPixels
+                  cx = sw / 2f; cy = sh / 2f
+                  cursor = ArrowView(this)
+                  cursorLp = lp(false, 0, 0).apply { width = dp(28); height = dp(28) }
+                  wm.addView(cursor, cursorLp); views.add(cursor)
+                  moveBy(0f, 0f)
+                  buildPad()
+                  buildKeyboard()
+              }
+
+              override fun onDestroy() {
+                  views.forEach { try { wm.removeView(it) } catch (_: Exception) {} }
+                  views.clear()
+                  super.onDestroy()
+              }
+
+              private fun lp(touchable: Boolean, x: Int, y: Int): WLP {
+                  var f = WLP.FLAG_NOT_FOCUSABLE or WLP.FLAG_LAYOUT_IN_SCREEN or WLP.FLAG_LAYOUT_NO_LIMITS
+                  if (!touchable) f = f or WLP.FLAG_NOT_TOUCHABLE
+                  return WLP(WLP.WRAP_CONTENT, WLP.WRAP_CONTENT, WLP.TYPE_ACCESSIBILITY_OVERLAY, f, PixelFormat.TRANSLUCENT).apply {
+                      gravity = Gravity.TOP or Gravity.START; this.x = x; this.y = y
+                  }
+              }
+
+              private fun moveBy(dx: Float, dy: Float) {
+                  cx = (cx + dx).coerceIn(0f, sw - 1f)
+                  cy = (cy + dy).coerceIn(0f, sh - 1f)
+                  cursorLp.x = (cx - 3).toInt(); cursorLp.y = (cy - 3).toInt()
+                  wm.updateViewLayout(cursor, cursorLp)
+              }
+
+              // ---------- gestos (toques reais do sistema) ----------
+              private fun gesture(pts: List<PointF>, dur: Long) {
+                  val p = Path()
+                  p.moveTo(pts[0].x, pts[0].y)
+                  for (i in 1 until pts.size) p.lineTo(pts[i].x, pts[i].y)
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, dur.coerceIn(1, 10000))).build()
+                  dispatchGesture(g, null, null)
+              }
+              private fun tap() = gesture(listOf(PointF(cx, cy)), 50)
+              private fun longPress() = gesture(listOf(PointF(cx, cy)), 700)
+              private fun swipe(dx: Float, dy: Float) {
+                  val ex = (cx + dx * 3).coerceIn(1f, sw - 1f)
+                  val ey = (cy + dy * 3).coerceIn(1f, sh - 1f)
+                  gesture(listOf(PointF(cx, cy), PointF(ex, ey)), 300)
+              }
+
+              // ---------- UI ----------
+              private fun btn(label: String, w: Int = 44, onTap: (TextView) -> Unit): TextView = TextView(this).apply {
+                  text = label; setTextColor(Color.WHITE); gravity = Gravity.CENTER; textSize = 15f
+                  setBackgroundColor(0xFF3A3A44.toInt()); minWidth = dp(w)
+                  setPadding(dp(6), dp(10), dp(6), dp(10))
+                  layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                      .apply { setMargins(dp(2), dp(2), dp(2), dp(2)) }
+                  setOnClickListener { onTap(this) }
+              }
+
+              private fun row(vararg v: View) = LinearLayout(this).apply {
+                  orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_HORIZONTAL
+                  v.forEach { addView(it) }
+              }
+
+              private fun panel(title: String, x: Int, y: Int, body: LinearLayout.() -> Unit) {
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(0xE0141419.toInt()); setPadding(dp(6), dp(6), dp(6), dp(6))
+                  }
+                  val params = lp(true, x, y)
+                  val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  val tv = TextView(this).apply {
+                      text = "\u2630 $title"; setTextColor(0xFFCCCCCC.toInt()); textSize = 12f
+                      setPadding(dp(4), dp(6), dp(4), dp(10))
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  }
+                  val min = TextView(this).apply {
+                      text = "\u2013"; setTextColor(Color.WHITE); textSize = 16f; setPadding(dp(12), dp(2), dp(12), dp(6))
+                  }
+                  header.addView(tv); header.addView(min)
+                  val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  content.body()
+                  min.setOnClickListener { content.visibility = if (content.visibility == View.GONE) View.VISIBLE else View.GONE }
+                  var ox = 0f; var oy = 0f; var px = 0; var py = 0
+                  tv.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { ox = e.rawX; oy = e.rawY; px = params.x; py = params.y }
+                          MotionEvent.ACTION_MOVE -> {
+                              params.x = px + (e.rawX - ox).toInt(); params.y = py + (e.rawY - oy).toInt()
+                              wm.updateViewLayout(box, params)
+                          }
+                      }
+                      true
+                  }
+                  box.addView(header); box.addView(content)
+                  wm.addView(box, params); views.add(box)
+              }
+
+              private fun buildPad() {
+                  panel("Touchpad", dp(16), sh - dp(280)) {
+                      val area = View(this@PcService).apply {
+                          setBackgroundColor(0xFF222222.toInt())
+                          layoutParams = LinearLayout.LayoutParams(dp(240), dp(140))
+                      }
+                      var lx = 0f; var ly = 0f; var t0 = 0L; var moved = 0f; var sumX = 0f; var sumY = 0f
+                      val path = mutableListOf<PointF>()
+                      area.setOnTouchListener { _, e ->
+                          when (e.action) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  lx = e.x; ly = e.y; t0 = System.currentTimeMillis(); moved = 0f; sumX = 0f; sumY = 0f
+                                  path.clear(); path.add(PointF(cx, cy))
+                              }
+                              MotionEvent.ACTION_MOVE -> {
+                                  val dx = e.x - lx; val dy = e.y - ly; lx = e.x; ly = e.y
+                                  moved += abs(dx) + abs(dy)
+                                  if (scroll) { sumX += dx; sumY += dy }
+                                  else { moveBy(dx * 1.8f, dy * 1.8f); if (drag) path.add(PointF(cx, cy)) }
+                              }
+                              MotionEvent.ACTION_UP -> {
+                                  val dur = System.currentTimeMillis() - t0
+                                  when {
+                                      scroll -> if (moved > 10) swipe(sumX, sumY)
+                                      drag && path.size > 1 -> gesture(path, dur.coerceAtLeast(200))
+                                      moved < 15 && dur < 350 -> tap()
+                                      moved < 15 && dur >= 500 -> longPress()
+                                  }
+                              }
+                          }
+                          true
+                      }
+                      addView(area)
+                      addView(row(
+                          btn("Esq") { tap() },
+                          btn("Dir") { longPress() },
+                          btn("Arrastar") { b -> drag = !drag; if (drag) scroll = false; b.setBackgroundColor(if (drag) 0xFF22AA77.toInt() else 0xFF3A3A44.toInt()) },
+                          btn("Rolar") { b -> scroll = !scroll; if (scroll) drag = false; b.setBackgroundColor(if (scroll) 0xFF22AA77.toInt() else 0xFF3A3A44.toInt()) }
+                      ))
+                  }
+              }
+
+              // ---------- teclado ----------
+              private val shiftMap = mapOf('1' to "!", '2' to "@", '3' to "#", '4' to "$", '5' to "%", '6' to "&", '7' to "*", '8' to "(", '9' to ")", '0' to ")", ',' to "<", '.' to ">")
+
+              private fun buildKeyboard() {
+                  panel("Teclado", dp(8), dp(60)) {
+                      val rows = listOf("1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm,.-")
+                      for (r in rows) {
+                          val keys = r.map { c ->
+                              val k = btn(c.toString(), 30) { _ ->
+                                  typeText(if (shift) (shiftMap[c] ?: c.uppercase()) else c.toString())
+                                  if (shift) { shift = false; refreshKeys() }
+                              }
+                              k.tag = c; keyViews.add(k); k
+                          }
+                          addView(row(*keys.toTypedArray()))
+                      }
+                      addView(row(
+                          btn("\u21E7", 36) { b -> shift = !shift; b.setBackgroundColor(if (shift) 0xFF22AA77.toInt() else 0xFF3A3A44.toInt()); refreshKeys() },
+                          btn("Espaco", 90) { typeText(" ") },
+                          btn("\u232B", 40) { backspace() },
+                          btn("\u21B5", 40) { enter() }
+                      ))
+                      addView(row(
+                          btn("Voltar", 50) { performGlobalAction(GLOBAL_ACTION_BACK) },
+                          btn("\u2190", 36) { moveCaret(-1) },
+                          btn("\u2192", 36) { moveCaret(1) },
+                          btn("/", 30) { typeText("/") },
+                          btn(":", 30) { typeText(":") },
+                          btn("?", 30) { typeText("?") }
+                      ))
+                  }
+              }
+
+              private fun refreshKeys() {
+                  keyViews.forEach {
+                      val c = it.tag as Char
+                      it.text = if (shift) (shiftMap[c] ?: c.uppercase()) else c.toString()
+                  }
+              }
+
+              private fun focused(): AccessibilityNodeInfo? = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+
+              private fun setText(n: AccessibilityNodeInfo, t: String, caret: Int) {
+                  val a = Bundle(); a.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, t)
+                  n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, a)
+                  val s = Bundle()
+                  s.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, caret)
+                  s.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, caret)
+                  n.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, s)
+              }
+
+              private fun state(n: AccessibilityNodeInfo): Triple<String, Int, Int> {
+                  if (n.isShowingHintText) return Triple("", 0, 0)
+                  val t = n.text?.toString() ?: ""
+                  var a = n.textSelectionStart; var b = n.textSelectionEnd
+                  if (a < 0) a = t.length
+                  if (b < a) b = a
+                  return Triple(t, a.coerceAtMost(t.length), b.coerceAtMost(t.length))
+              }
+
+              private fun typeText(s: String) {
+                  val n = focused() ?: return
+                  val (t, a, b) = state(n)
+                  setText(n, t.substring(0, a) + s + t.substring(b), a + s.length)
+              }
+
+              private fun backspace() {
+                  val n = focused() ?: return
+                  val (t, a, b) = state(n)
+                  if (a != b) setText(n, t.substring(0, a) + t.substring(b), a)
+                  else if (a > 0) setText(n, t.substring(0, a - 1) + t.substring(a), a - 1)
+              }
+
+              private fun moveCaret(d: Int) {
+                  val n = focused() ?: return
+                  val (t, a, _) = state(n)
+                  val p = (a + d).coerceIn(0, t.length)
+                  val s = Bundle()
+                  s.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, p)
+                  s.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, p)
+                  n.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, s)
+              }
+
+              private fun enter() {
+                  val n = focused() ?: return
+                  if (Build.VERSION.SDK_INT >= 30) n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                  else typeText("\n")
+              }
+          }
+          PCEOF
+          mkdir -p pc/app/src/main/res/values
+          cat > pc/app/src/main/res/values/strings.xml <<'PCEOF'
+          <resources>
+              <string name="desc">Mostra um cursor de mouse, touchpad e teclado flutuantes. Usa gestos e preenchimento de texto para controlar a tela.</string>
+          </resources>
+          PCEOF
+          mkdir -p pc/app/src/main/res/xml
+          cat > pc/app/src/main/res/xml/accessibility_config.xml <<'PCEOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeAllMask"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault|flagIncludeNotImportantViews"
+              android:canPerformGestures="true"
+              android:canRetrieveWindowContent="true"
+              android:description="@string/desc"
+              android:notificationTimeout="100"/>
+          PCEOF
+          cat > pc/build.gradle.kts <<'PCEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          PCEOF
+          mkdir -p pc/gradle/wrapper
+          cat > pc/gradle/wrapper/gradle-wrapper.properties <<'PCEOF'
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
+          PCEOF
+          cat > pc/settings.gradle.kts <<'PCEOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "PcCursor"
+          include(":app")
+          PCEOF
+      - name: Compilar
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          cd pc
+          gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PcCursor-apk
+          path: pc/app/build/outputs/apk/debug/app-debug.apk
